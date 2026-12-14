@@ -1,6 +1,7 @@
 export const MAX_OUTPUT_SIDE = 8192;
 export const MAX_OUTPUT_PIXELS = 32_000_000;
-export const MAX_EXPORT_BYTES = 2 * 1024 * 1024;
+// Decimal megabytes, matching Finder and Windows. The file must be strictly under 2 MB.
+export const MAX_EXPORT_BYTES = 2_000_000 - 1;
 
 function readByteLength(encoded) {
   if (
@@ -13,6 +14,26 @@ function readByteLength(encoded) {
   return encoded.byteLength;
 }
 
+function measuredBytes(encoded) {
+  const reported = readByteLength(encoded);
+  const payload = encoded.payload;
+  let actual = reported;
+  if (
+    payload &&
+    typeof payload.size === "number" &&
+    Number.isFinite(payload.size)
+  ) {
+    actual = payload.size;
+  } else if (
+    payload &&
+    typeof payload.length === "number" &&
+    Number.isFinite(payload.length)
+  ) {
+    actual = payload.length;
+  }
+  return Math.max(reported, actual);
+}
+
 export async function largestWithinByteLimit(
   encode,
   min,
@@ -23,24 +44,25 @@ export async function largestWithinByteLimit(
     throw new Error("Export fit range is invalid.");
   }
   const atMax = await encode(max);
-  if (readByteLength(atMax) <= maxBytes) return { value: max, ...atMax };
+  if (measuredBytes(atMax) <= maxBytes)
+    return { value: max, ...atMax, byteLength: measuredBytes(atMax) };
   if (min === max) return null;
 
   const atMin = await encode(min);
-  if (readByteLength(atMin) > maxBytes) return null;
+  if (measuredBytes(atMin) > maxBytes) return null;
 
   const integer = Number.isInteger(min) && Number.isInteger(max);
   let low = min;
   let high = integer ? max - 1 : max;
-  let best = { value: min, ...atMin };
+  let best = { value: min, ...atMin, byteLength: measuredBytes(atMin) };
 
-  for (let step = 0; step < 8; step += 1) {
-    if (integer ? high <= low : high - low < 0.015) break;
+  for (let step = 0; step < 24; step += 1) {
+    if (integer ? high <= low : high - low < 0.001) break;
     const mid = integer ? Math.ceil((low + high) / 2) : (low + high) / 2;
     if (mid <= low || mid > high) break;
     const candidate = await encode(mid);
-    if (readByteLength(candidate) <= maxBytes) {
-      best = { value: mid, ...candidate };
+    if (measuredBytes(candidate) <= maxBytes) {
+      best = { value: mid, ...candidate, byteLength: measuredBytes(candidate) };
       low = mid;
     } else if (integer) {
       high = mid - 1;
@@ -49,7 +71,7 @@ export async function largestWithinByteLimit(
     }
   }
 
-  return best;
+  return measuredBytes(best) <= maxBytes ? best : null;
 }
 
 export function scaledDimensions(width, height, scale) {
@@ -75,24 +97,36 @@ export async function fitExport({
     return { ...encoded, width, height };
   }
 
+  const accept = (encoded, targetWidth, targetHeight) => {
+    if (
+      !encoded ||
+      !Number.isFinite(targetWidth) ||
+      !Number.isFinite(targetHeight) ||
+      measuredBytes(encoded) > maxBytes
+    ) {
+      return null;
+    }
+    return {
+      ...encoded,
+      byteLength: measuredBytes(encoded),
+      width: targetWidth,
+      height: targetHeight,
+    };
+  };
+
   const atSize = async (targetWidth, targetHeight) => {
     if (!lossy) {
       const lossless = await encode(targetWidth, targetHeight, null);
-      if (readByteLength(lossless) <= maxBytes) {
-        return { ...lossless, width: targetWidth, height: targetHeight };
-      }
-      if (allowPalette) {
-        const paletted = await largestWithinByteLimit(
-          (level) => encode(targetWidth, targetHeight, level),
-          1,
-          100,
-          maxBytes,
-        );
-        if (paletted) {
-          return { ...paletted, width: targetWidth, height: targetHeight };
-        }
-      }
-      return { ...lossless, width: targetWidth, height: targetHeight };
+      const kept = accept(lossless, targetWidth, targetHeight);
+      if (kept) return kept;
+      if (!allowPalette) return null;
+      const paletted = await largestWithinByteLimit(
+        (level) => encode(targetWidth, targetHeight, level),
+        1,
+        100,
+        maxBytes,
+      );
+      return accept(paletted, targetWidth, targetHeight);
     }
 
     const fitted = await largestWithinByteLimit(
@@ -101,13 +135,11 @@ export async function fitExport({
       requested,
       maxBytes,
     );
-    if (fitted) return { ...fitted, width: targetWidth, height: targetHeight };
-    const smallest = await encode(targetWidth, targetHeight, 1);
-    return { ...smallest, width: targetWidth, height: targetHeight };
+    return accept(fitted, targetWidth, targetHeight);
   };
 
   const full = await atSize(width, height);
-  if (readByteLength(full) <= maxBytes) return full;
+  if (full) return full;
   if (width <= 1 && height <= 1) {
     throw new Error("Could not export this image under 2 MB.");
   }
@@ -123,7 +155,7 @@ export async function fitExport({
       const size = scaledDimensions(width, height, scale);
       const encoded = await encode(size.width, size.height, tightSetting);
       return {
-        byteLength: encoded.byteLength,
+        byteLength: measuredBytes(encoded),
         payload: encoded.payload,
         width: size.width,
         height: size.height,
@@ -133,13 +165,13 @@ export async function fitExport({
     Math.max(minScale, highScale),
     maxBytes,
   );
-  if (!scaled || readByteLength(scaled) > maxBytes) {
+  const fittedScale = accept(scaled, scaled?.width, scaled?.height);
+  if (!fittedScale) {
     throw new Error("Could not export this image under 2 MB.");
   }
 
-  const polished = await atSize(scaled.width, scaled.height);
-  if (readByteLength(polished) <= maxBytes) return polished;
-  return scaled;
+  const polished = await atSize(fittedScale.width, fittedScale.height);
+  return polished || fittedScale;
 }
 
 export function normalizeExportOptions(options = {}) {

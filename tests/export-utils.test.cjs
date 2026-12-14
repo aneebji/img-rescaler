@@ -177,7 +177,7 @@ test("output validation enforces whole pixels, side and total-area limits", () =
 });
 
 test("export fitting keeps the highest setting that stays within 2 MB", async () => {
-  assert.equal(helpers.MAX_EXPORT_BYTES, 2 * 1024 * 1024);
+  assert.equal(helpers.MAX_EXPORT_BYTES, 2_000_000 - 1);
   const fitted = await helpers.largestWithinByteLimit(
     async (quality) => ({ byteLength: quality * 1000, payload: quality }),
     1,
@@ -489,6 +489,41 @@ test("desktop keeps each exported image at or under 2 MB", async () => {
   if (uncapped.length > helpers.MAX_EXPORT_BYTES) {
     assert.ok(originalSize.results[0].size > helpers.MAX_EXPORT_BYTES);
   }
+});
+
+test("desktop size limit keeps included originals under 2 MB", async () => {
+  const bulky = path.join(temp, "bulky.png");
+  await sharp({
+    create: {
+      width: 1600,
+      height: 1200,
+      channels: 3,
+      noise: { type: "gaussian", mean: 128, sigma: 50 },
+    },
+  })
+    .png({ compressionLevel: 0 })
+    .toFile(bulky);
+  const originalStat = await fs.stat(bulky);
+  assert.ok(originalStat.size > helpers.MAX_EXPORT_BYTES);
+  const output = path.join(temp, "capped-originals");
+  await fs.mkdir(output, { recursive: true });
+  const result = await handlers.get("resize-images")(eventFor(), {
+    images: [{ path: bulky, name: "bulky.png" }],
+    resolutions: [{ width: 400, height: 300 }],
+    outputDir: output,
+    format: "png",
+    quality: 0.9,
+    includeOriginals: true,
+  });
+  assert.equal(result.results[0].error, null);
+  assert.ok(result.results[0].size <= helpers.MAX_EXPORT_BYTES);
+  const saved = await fs.readdir(path.join(result.outputDir, "originals"));
+  assert.equal(saved.length, 1);
+  const savedStat = await fs.stat(
+    path.join(result.outputDir, "originals", saved[0]),
+  );
+  assert.ok(savedStat.size <= helpers.MAX_EXPORT_BYTES);
+  assert.ok(savedStat.size < originalStat.size);
 });
 
 test("desktop retains originals by default and isolates corrupt-image failures", async () => {

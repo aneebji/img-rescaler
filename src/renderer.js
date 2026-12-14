@@ -527,8 +527,11 @@ function renderFormat() {
   $("include-originals").checked = state.includeOriginals;
   $("size-limit").checked = state.limitFileSize;
   $("size-limit-hint").textContent = state.limitFileSize
-    ? "Preset: each file stays under 2 MB."
+    ? "Every file in the export stays under 2 MB."
     : "Original export, with no file-size cap.";
+  $("originals-hint").textContent = state.limitFileSize
+    ? "Included, and reduced under 2 MB when the source is larger."
+    : "Keep the source files in your export";
   layoutCrop();
 }
 function layoutCrop() {

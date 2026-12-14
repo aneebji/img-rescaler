@@ -107,7 +107,64 @@ async function uniqueDestName(dir, fileName) {
   }
 }
 
-async function copyOriginals(dest, images) {
+async function encodeSharp(pipeline, format, encoderQuality) {
+  if (format === "jpeg") {
+    pipeline = pipeline.flatten({ background: "#ffffff" }).jpeg({
+      quality: encoderQuality,
+      mozjpeg: true,
+    });
+  } else if (format === "webp") {
+    pipeline = pipeline.webp({ quality: encoderQuality, effort: 5 });
+  } else if (encoderQuality == null) {
+    pipeline = pipeline.png({ compressionLevel: 9 });
+  } else {
+    pipeline = pipeline.png({
+      compressionLevel: 9,
+      palette: true,
+      quality: encoderQuality,
+      effort: 7,
+    });
+  }
+  const data = await pipeline.toBuffer();
+  return { byteLength: data.length, payload: data };
+}
+
+async function fitSourceFile(filePath, maxBytes) {
+  const { fitExport, orientedDimensions, fileBase } = await exportUtils;
+  const source = await resolveInput(filePath);
+  const metadata = await sharp(source).metadata();
+  const { width, height } = orientedDimensions(metadata);
+  if (!width || !height) throw new Error("Could not read image dimensions.");
+  const format =
+    metadata.format === "png" || metadata.format === "webp"
+      ? metadata.format
+      : "jpeg";
+  const fitted = await fitExport({
+    width,
+    height,
+    format,
+    quality: 0.9,
+    maxBytes,
+    allowPalette: format === "png",
+    encode: async (targetWidth, targetHeight, encoderQuality) => {
+      let pipeline = sharp(source).rotate();
+      if (targetWidth !== width || targetHeight !== height) {
+        pipeline = pipeline.resize(targetWidth, targetHeight, {
+          fit: "fill",
+          kernel: sharp.kernel.lanczos3,
+        });
+      }
+      return encodeSharp(pipeline, format, encoderQuality);
+    },
+  });
+  const ext = format === "jpeg" ? "jpg" : format;
+  return {
+    payload: fitted.payload,
+    name: `${fileBase(path.basename(filePath))}.${ext}`,
+  };
+}
+
+async function copyOriginals(dest, images, maxBytes) {
   const originalsDir = path.join(dest, "originals");
   await fs.mkdir(originalsDir, { recursive: true });
   const seen = new Set();
@@ -118,8 +175,15 @@ async function copyOriginals(dest, images) {
       continue;
     }
     seen.add(source);
-    const target = await uniqueDestName(originalsDir, path.basename(source));
-    await fs.copyFile(source, target);
+    const stat = await fs.stat(source);
+    if (maxBytes == null || stat.size <= maxBytes) {
+      const target = await uniqueDestName(originalsDir, path.basename(source));
+      await fs.copyFile(source, target);
+      continue;
+    }
+    const fitted = await fitSourceFile(source, maxBytes);
+    const target = await uniqueDestName(originalsDir, fitted.name);
+    await fs.writeFile(target, fitted.payload);
   }
 }
 
@@ -331,7 +395,8 @@ handle("resize-images", async (event, payload = {}) => {
     }
   };
   progress({ phase: "preparing", current: 0, percent: 0 });
-  if (options.includeOriginals) await copyOriginals(dest, images);
+  if (options.includeOriginals)
+    await copyOriginals(dest, images, options.maxBytes);
   const results = [];
   const usedOutputs = new Set();
 
@@ -517,25 +582,7 @@ async function resizeOne({
         kernel: sharp.kernel.lanczos3,
       });
     }
-    if (format === "jpeg") {
-      pipeline = pipeline.flatten({ background: "#ffffff" }).jpeg({
-        quality: encoderQuality,
-        mozjpeg: true,
-      });
-    } else if (format === "webp") {
-      pipeline = pipeline.webp({ quality: encoderQuality, effort: 5 });
-    } else if (encoderQuality == null) {
-      pipeline = pipeline.png({ compressionLevel: 9 });
-    } else {
-      pipeline = pipeline.png({
-        compressionLevel: 9,
-        palette: true,
-        quality: encoderQuality,
-        effort: 7,
-      });
-    }
-    const data = await pipeline.toBuffer();
-    return { byteLength: data.length, payload: data };
+    return encodeSharp(pipeline, format, encoderQuality);
   };
   const fitted = await fitExport({
     width: presetWidth,

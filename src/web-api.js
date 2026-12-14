@@ -1,5 +1,6 @@
 import JSZip from "jszip";
 import {
+  fileBase,
   fitExport,
   normalizeCrop,
   normalizeExportOptions,
@@ -239,6 +240,64 @@ function blobFromCanvas(canvas, format, encoderQuality) {
   });
 }
 
+function sourceFormat(file) {
+  if (file.type === "image/png") return "png";
+  if (file.type === "image/webp") return "webp";
+  return "jpeg";
+}
+
+async function encodeBitmap(
+  bitmap,
+  format,
+  outputWidth,
+  outputHeight,
+  encoderQuality,
+) {
+  const canvas = document.createElement("canvas");
+  canvas.width = outputWidth;
+  canvas.height = outputHeight;
+  try {
+    const ctx = canvas.getContext("2d");
+    if (!ctx)
+      throw new Error("Your browser could not create an export canvas.");
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    if (format === "jpeg") {
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, outputWidth, outputHeight);
+    }
+    ctx.drawImage(bitmap, 0, 0, outputWidth, outputHeight);
+    const blob = await blobFromCanvas(canvas, format, encoderQuality);
+    return { byteLength: blob.size, payload: blob };
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
+async function originalForExport(id, file, maxBytes) {
+  if (maxBytes == null || file.size <= maxBytes) {
+    return { blob: file, name: file.name || "image" };
+  }
+  const bitmap = await bitmapForId(id);
+  const { width, height } = bitmapSize(bitmap);
+  const format = sourceFormat(file);
+  const fitted = await fitExport({
+    width,
+    height,
+    format,
+    quality: 0.9,
+    maxBytes,
+    encode: (outputWidth, outputHeight, encoderQuality) =>
+      encodeBitmap(bitmap, format, outputWidth, outputHeight, encoderQuality),
+  });
+  const ext = format === "jpeg" ? "jpg" : format;
+  return {
+    blob: fitted.payload,
+    name: `${fileBase(file.name || "image")}.${ext}`,
+  };
+}
+
 async function cropToImage(
   id,
   crop,
@@ -332,11 +391,16 @@ async function resizeImages(payload = {}) {
       const file = filesById.get(imageKey);
       if (!file || seen.has(imageKey)) continue;
       seen.add(imageKey);
+      const original = await originalForExport(
+        imageKey,
+        file,
+        options.maxBytes,
+      );
       const originalName = uniqueName(
         usedOriginals,
-        safeFileName(image.name || file.name || "image"),
+        safeFileName(original.name || image.name || file.name || "image"),
       );
-      zip.file(`${folder}/originals/${originalName}`, file);
+      zip.file(`${folder}/originals/${originalName}`, original.blob);
     }
   }
 
